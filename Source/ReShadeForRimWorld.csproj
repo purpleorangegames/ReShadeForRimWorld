@@ -2,7 +2,7 @@
   <PropertyGroup>
     <AssemblyName>ReShadeForRimWorld</AssemblyName>
     <RootNamespace>ReShadeForRimWorld</RootNamespace>
-    <Version>1.1.1</Version>
+    <Version>1.2.0</Version>
     <Authors>tiagocc0</Authors>
     <TargetFramework>net10.0</TargetFramework>
     <LangVersion>latest</LangVersion>
@@ -19,7 +19,7 @@
 
   <ItemGroup>
     <!-- reference only, the game and the Harmony mod provide the real dlls -->
-    <PackageReference Include="Krafs.Rimworld.Ref" Version="1.7.4985-unstable" ExcludeAssets="runtime" PrivateAssets="all" />
+    <PackageReference Include="Krafs.Rimworld.Ref" Version="1.7.5028" ExcludeAssets="runtime" PrivateAssets="all" />
     <PackageReference Include="Lib.Harmony.Ref" Version="3.0.0-rc.3" ExcludeAssets="runtime" PrivateAssets="all" />
   </ItemGroup>
 </Project>

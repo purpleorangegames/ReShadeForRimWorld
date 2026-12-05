@@ -2,61 +2,100 @@ using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
-using Brutal.GlfwApi;
 using Brutal.ImGuiApi;
 using Brutal.Numerics;
 using HarmonyLib;
+using Waylith.Windowing;
 
 namespace ReShadeForRimWorld;
 
-// The game uses Dear ImGui only to draw, it never feeds it input. These patches on the GLFW input bridge
+// The game uses Dear ImGui only to draw, it never feeds it input. These patches on the game's window input bridge
 // give ImGui the mouse and keyboard, and keep the game from seeing what the overlay used.
 [HarmonyPatch]
 public static class InputHook
 {
-    private const string Bridge = "RimWorldWaylith.GlfwInputBridge";
+    private const string Bridge = "RimWorldWaylith.WindowInputBridge";
+
+    // the game's own scroll scale
+    private static readonly double PixelsPerNotch = OperatingSystem.IsMacOS() ? 30 : 10;
+    private static readonly double LinesPerNotch = OperatingSystem.IsMacOS() ? 3 : 1;
 
     private static bool OverlayWantsMouse => Overlay.Open && ImGui.GetIO().WantCaptureMouse;
     private static bool OverlayWantsKeyboard => Overlay.Open && (ImGui.GetIO().WantCaptureKeyboard || ImGui.GetIO().WantTextInput);
 
-    [HarmonyPatch(Bridge, "OnCursorPos"), HarmonyPostfix]
-    public static void CursorPos(GlfwWindow window, double2 pos)
+    // ImGui works in framebuffer pixels, the same as the event's physical position
+    private static void MoveMouse(ScaledPoint position)
     {
-        // ImGui works in framebuffer pixels, GLFW reports window coordinates
-        int2 fb = window.FramebufferSize, size = window.Size;
-        float sx = size.X > 0 ? (float)fb.X / size.X : 1f;
-        float sy = size.Y > 0 ? (float)fb.Y / size.Y : 1f;
-        ImGui.GetIO().AddMousePosEvent((float)pos.X * sx, (float)pos.Y * sy);
+        PixelPoint p = position.Physical;
+        ImGui.GetIO().AddMousePosEvent((float)p.X, (float)p.Y);
     }
 
-    [HarmonyPatch(Bridge, "OnMouseButton"), HarmonyPrefix]
-    public static bool MouseButton(GlfwMouseButton button, GlfwButtonAction action, GlfwModifier mods)
+    [HarmonyPatch(Bridge, "OnPointerMoved"), HarmonyPostfix]
+    public static void PointerMoved(in PointerEvent e)
     {
-        if (!Overlay.Open || (int)button > 4)
+        if (e.Kind == PointerKind.Mouse || e.IsPrimary)
+        {
+            MoveMouse(e.Position);
+        }
+    }
+
+    [HarmonyPatch(Bridge, "OnPointerPressed"), HarmonyPrefix]
+    public static bool PointerPressed(in PointerEvent e) => Button(in e, true);
+
+    [HarmonyPatch(Bridge, "OnPointerReleased"), HarmonyPrefix]
+    public static bool PointerReleased(in PointerEvent e) => Button(in e, false);
+
+    private static bool Button(in PointerEvent e, bool pressed)
+    {
+        if (!Overlay.Open || e.Button is not PointerButton button || button > PointerButton.Forward)
         {
             return true;
         }
         bool captured = OverlayWantsMouse;
-        AddMods(mods);
-        ImGui.GetIO().AddMouseButtonEvent((int)button, action == GlfwButtonAction.Press);
+        AddMods(e.Modifiers);
+        MoveMouse(e.Position);
+        ImGui.GetIO().AddMouseButtonEvent((int)button, pressed);
         // releases always reach the game so nothing stays held
-        return !(captured && action == GlfwButtonAction.Press);
+        return !(captured && pressed);
     }
 
-    [HarmonyPatch(Bridge, "OnScroll"), HarmonyPrefix]
-    public static bool Scroll(double2 offset)
+    [HarmonyPatch(Bridge, "OnScrolled"), HarmonyPrefix]
+    public static bool Scrolled(in ScrollEvent e)
     {
         if (!Overlay.Open)
         {
             return true;
         }
         bool captured = OverlayWantsMouse;
-        ImGui.GetIO().AddMouseWheelEvent((float)offset.X, (float)offset.Y);
+        double notch = e.Delta.Unit == ScrollUnit.Lines ? LinesPerNotch : PixelsPerNotch;
+        ImGui.GetIO().AddMouseWheelEvent((float)(e.Delta.X / notch), (float)(e.Delta.Y / notch));
         return !captured;
     }
 
-    [HarmonyPatch(Bridge, "OnKey"), HarmonyPrefix]
-    public static bool Key(GlfwKey key, GlfwKeyAction action, GlfwModifier mods)
+    [HarmonyPatch(Bridge, "OnKeyDown"), HarmonyPrefix]
+    public static bool KeyDown(in KeyEvent e, ref bool __result)
+    {
+        if (Key(e.Physical, true, e.IsRepeat, e.Modifiers))
+        {
+            return true;
+        }
+        __result = true;
+        return false;
+    }
+
+    [HarmonyPatch(Bridge, "OnKeyUp"), HarmonyPrefix]
+    public static bool KeyUp(in KeyEvent e, ref bool __result)
+    {
+        if (Key(e.Physical, false, false, e.Modifiers))
+        {
+            return true;
+        }
+        __result = true;
+        return false;
+    }
+
+    // true when the game should get the key too
+    private static bool Key(PhysicalKey key, bool down, bool repeat, Modifiers mods)
     {
         Runtime rt = ReShadeMod.Runtime;
         if (rt == null)
@@ -64,34 +103,36 @@ public static class InputHook
             return true;
         }
         Settings s = rt.Settings;
-        if (Overlay.WaitingForKey != 0 && action == GlfwKeyAction.Press && key != GlfwKey.Unknown)
+        int code = KeyCodes.Code(key);
+        bool press = down && !repeat;
+        if (Overlay.WaitingForKey != 0 && press && code != 0)
         {
-            if (key != GlfwKey.Escape)
+            if (key != PhysicalKey.Escape)
             {
                 if (Overlay.WaitingForKey == 1)
                 {
-                    s.OverlayKey = (int)key;
+                    s.OverlayKey = code;
                 }
                 else
                 {
-                    s.ScreenshotKey = (int)key;
+                    s.ScreenshotKey = code;
                 }
                 s.Save();
             }
             Overlay.WaitingForKey = 0;
             return false;
         }
-        if ((int)key == s.OverlayKey && !OverlayWantsTextOnly())
+        if (code != 0 && code == s.OverlayKey && !OverlayWantsTextOnly())
         {
-            if (action == GlfwKeyAction.Press)
+            if (press)
             {
                 Overlay.Open = !Overlay.Open;
             }
             return false;
         }
-        if ((int)key == s.ScreenshotKey && !OverlayWantsTextOnly())
+        if (code != 0 && code == s.ScreenshotKey && !OverlayWantsTextOnly())
         {
-            if (action == GlfwKeyAction.Press)
+            if (press)
             {
                 ReShadeMod.TakeScreenshot();
             }
@@ -102,27 +143,30 @@ public static class InputHook
             return true;
         }
         bool captured = OverlayWantsKeyboard;
-        ImGuiKey k = Translate(key);
+        ImGuiKey k = KeyCodes.ImGui(key);
         AddMods(mods);
         if (k != ImGuiKey.None)
         {
-            ImGui.GetIO().AddKeyEvent(k, action != GlfwKeyAction.Release);
+            ImGui.GetIO().AddKeyEvent(k, down);
         }
-        return !(captured && action != GlfwKeyAction.Release);
+        return !(captured && down);
     }
 
     // while typing in a text box, the overlay and screenshot keys are just keys
     private static bool OverlayWantsTextOnly() => Overlay.Open && ImGui.GetIO().WantTextInput;
 
-    [HarmonyPatch(Bridge, "OnChar"), HarmonyPrefix]
-    public static bool Char(uint codepoint)
+    [HarmonyPatch(Bridge, "OnTextInput"), HarmonyPrefix]
+    public static bool TextInput(in TextInputEvent e)
     {
         if (!Overlay.Open)
         {
             return true;
         }
         bool captured = OverlayWantsKeyboard;
-        ImGui.GetIO().AddInputCharacter(codepoint);
+        foreach (Rune r in e.Text.EnumerateRunes())
+        {
+            ImGui.GetIO().AddInputCharacter((uint)r.Value);
+        }
         return !captured;
     }
 
@@ -142,74 +186,13 @@ public static class InputHook
         }
     }
 
-    private static void AddMods(GlfwModifier mods)
+    private static void AddMods(Modifiers mods)
     {
         var io = ImGui.GetIO();
-        io.AddKeyEvent(ImGuiKey.Mod_Ctrl, (mods & GlfwModifier.Control) != 0);
-        io.AddKeyEvent(ImGuiKey.Mod_Shift, (mods & GlfwModifier.Shift) != 0);
-        io.AddKeyEvent(ImGuiKey.Mod_Alt, (mods & GlfwModifier.Alt) != 0);
-        io.AddKeyEvent(ImGuiKey.Mod_Super, (mods & GlfwModifier.Super) != 0);
-    }
-
-    // same mapping as imgui_impl_glfw
-    private static ImGuiKey Translate(GlfwKey key)
-    {
-        int k = (int)key;
-        if (k >= (int)GlfwKey.A && k <= (int)GlfwKey.Z)
-        {
-            return ImGuiKey.A + (k - (int)GlfwKey.A);
-        }
-        if (k >= (int)GlfwKey.Number0 && k <= (int)GlfwKey.Number9)
-        {
-            return ImGuiKey._0 + (k - (int)GlfwKey.Number0);
-        }
-        if (k >= (int)GlfwKey.F1 && k <= (int)GlfwKey.F24)
-        {
-            return ImGuiKey.F1 + (k - (int)GlfwKey.F1);
-        }
-        if (k >= (int)GlfwKey.Kp0 && k <= (int)GlfwKey.Kp9)
-        {
-            return ImGuiKey.Keypad0 + (k - (int)GlfwKey.Kp0);
-        }
-        return key switch
-        {
-            GlfwKey.Tab => ImGuiKey.Tab,
-            GlfwKey.Left => ImGuiKey.LeftArrow,
-            GlfwKey.Right => ImGuiKey.RightArrow,
-            GlfwKey.Up => ImGuiKey.UpArrow,
-            GlfwKey.Down => ImGuiKey.DownArrow,
-            GlfwKey.PageUp => ImGuiKey.PageUp,
-            GlfwKey.PageDown => ImGuiKey.PageDown,
-            GlfwKey.Home => ImGuiKey.Home,
-            GlfwKey.End => ImGuiKey.End,
-            GlfwKey.Insert => ImGuiKey.Insert,
-            GlfwKey.Delete => ImGuiKey.Delete,
-            GlfwKey.Backspace => ImGuiKey.Backspace,
-            GlfwKey.Space => ImGuiKey.Space,
-            GlfwKey.Enter => ImGuiKey.Enter,
-            GlfwKey.KpEnter => ImGuiKey.KeypadEnter,
-            GlfwKey.Escape => ImGuiKey.Escape,
-            GlfwKey.Apostrophe => ImGuiKey.Apostrophe,
-            GlfwKey.Comma => ImGuiKey.Comma,
-            GlfwKey.Minus => ImGuiKey.Minus,
-            GlfwKey.Period => ImGuiKey.Period,
-            GlfwKey.Slash => ImGuiKey.Slash,
-            GlfwKey.Semicolon => ImGuiKey.Semicolon,
-            GlfwKey.Equal => ImGuiKey.Equal,
-            GlfwKey.LeftBracket => ImGuiKey.LeftBracket,
-            GlfwKey.Backslash => ImGuiKey.Backslash,
-            GlfwKey.RightBracket => ImGuiKey.RightBracket,
-            GlfwKey.GraveAccent => ImGuiKey.GraveAccent,
-            GlfwKey.LeftControl => ImGuiKey.LeftCtrl,
-            GlfwKey.RightControl => ImGuiKey.RightCtrl,
-            GlfwKey.LeftShift => ImGuiKey.LeftShift,
-            GlfwKey.RightShift => ImGuiKey.RightShift,
-            GlfwKey.LeftAlt => ImGuiKey.LeftAlt,
-            GlfwKey.RightAlt => ImGuiKey.RightAlt,
-            GlfwKey.LeftSuper => ImGuiKey.LeftSuper,
-            GlfwKey.RightSuper => ImGuiKey.RightSuper,
-            _ => ImGuiKey.None
-        };
+        io.AddKeyEvent(ImGuiKey.Mod_Ctrl, (mods & Modifiers.Control) != 0);
+        io.AddKeyEvent(ImGuiKey.Mod_Shift, (mods & Modifiers.Shift) != 0);
+        io.AddKeyEvent(ImGuiKey.Mod_Alt, (mods & Modifiers.Alt) != 0);
+        io.AddKeyEvent(ImGuiKey.Mod_Super, (mods & Modifiers.Super) != 0);
     }
 
     // copy and paste in text boxes go through the game's clipboard support

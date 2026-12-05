@@ -305,6 +305,10 @@ public sealed class LayerFeature : IRenderFeature, IPostBackbufferPass
     private readonly FxTexture[] one = new FxTexture[1], three = new FxTexture[3];
     private VkRenderPass uiClearPass, finalLoadPass;
     private object uiRenderer, overlayRenderer;
+    // our renderers get their own ImGui context: disposing one frees the textures of the current context and
+    // writes to the IO it was given, which must never be the game's (the game's context is gone by then anyway)
+    private readonly ImGuiContextPtr ownContext;
+    private readonly ImGuiIOPtr ownIO;
     private delegate void RenderFn(object renderer, object snapshot, ref FrameContext ctx);
     private RenderFn render;
     private DeviceEx device;
@@ -348,6 +352,12 @@ void main()
 
     public LayerFeature(Func<int, RenderTexture> scene, Func<bool> sceneActive)
     {
+        // main thread, between frames: switching contexts here doesn't race the game's ImGui frame
+        ImGuiContextPtr game = ImGui.GetCurrentContext();
+        ownContext = ImGui.CreateContext();
+        ImGui.SetCurrentContext(ownContext);
+        ownIO = ImGui.GetIO();
+        ImGui.SetCurrentContext(game);
         this.scene = scene;
         this.sceneActive = sceneActive;
         passes = new IRenderPass[] { this };
@@ -409,7 +419,7 @@ void main()
         render ??= Fast.Call<RenderFn>(type.GetMethod("Render"));
         int frames = ctx.RenderContext.FramesInFlight;
         return Activator.CreateInstance(type, ctx.GraphicsDevice, renderPass, 0, VkSampleCountFlags._1Bit, frames + 1, frames, 1024,
-            ctx.GraphicsDevice.ShaderLayoutCache, new ShaderModuleCache(ctx.Device));
+            ctx.GraphicsDevice.ShaderLayoutCache, new ShaderModuleCache(ctx.Device), ownIO);
     }
 
     private void DrawUi(object renderer, object snapshot, in FrameContext ctx, VkRenderPass renderPass, FxTexture target, bool clear)
@@ -684,8 +694,12 @@ void main()
         {
             QuitTrace.Try(t?.Name, () => t?.Dispose());
         }
+        ImGuiContextPtr game = ImGui.GetCurrentContext();
+        ImGui.SetCurrentContext(ownContext);
         QuitTrace.Try("the UI renderer", () => (uiRenderer as IDisposable)?.Dispose());
         QuitTrace.Try("the overlay renderer", () => (overlayRenderer as IDisposable)?.Dispose());
+        ImGui.SetCurrentContext(game);
+        QuitTrace.Try("our ImGui context", () => ImGui.DestroyContext(ownContext));
         QuitTrace.Try("unpremultiply", unpremultiply.Dispose);
         QuitTrace.Try("composite", composite.Dispose);
     }

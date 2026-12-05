@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using Brutal.GlfwApi;
 using Brutal.ImGuiApi;
 using Brutal.Numerics;
 
@@ -30,7 +29,7 @@ public static class Overlay
     private static readonly float4 green = new() { X = 0.5f, Y = 0.9f, Z = 0.5f, W = 1f };
     private static readonly float4 yellow = new() { X = 1f, Y = 0.85f, Z = 0.4f, W = 1f };
 
-    public static string KeyName(int key) => key <= 0 ? "None" : Enum.IsDefined(typeof(GlfwKey), key) ? ((GlfwKey)key).ToString() : "Key " + key;
+    public static string KeyName(int key) => KeyCodes.Name(key);
 
     // opens a folder in the system's file manager
     public static void OpenFolder(string path)
