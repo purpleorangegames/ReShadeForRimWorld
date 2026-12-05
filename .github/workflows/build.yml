@@ -30,7 +30,7 @@ jobs:
             script: build-windows.sh
             file: reshadefx.dll
           - name: osx
-            os: macos-14
+            os: macos-15
             script: build-macos.sh
             file: libreshadefx.dylib
     runs-on: ${{ matrix.os }}
